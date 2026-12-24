@@ -3,6 +3,8 @@
 বিভিন্ন exchange-এর live crypto price যাচাই করে শুধু **legit price gap** খুঁজে দেয় —
 যেখানে সত্যিই কিনে, পাঠিয়ে, বেচে লাভ করা যায়।
 
+🏠 **হোম স্ক্রিন widget:** অ্যাপ না খুলেই সেরা legit gap, প্রতি মিনিটে realtime auto scan।
+
 📥 **APK ডাউনলোড:** [সর্বশেষ release](https://github.com/easinarafat81/crypto-gap-scanner/releases/latest)
 
 ৭টি exchange-এর live price যাচাই করে শুধু সেই gap দেখায় যেটা সত্যিই কাজে লাগানো যায়:

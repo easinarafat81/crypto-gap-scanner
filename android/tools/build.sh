@@ -12,7 +12,7 @@ ANDROID_JAR="$TOOLS/android-sdk/platforms/android-36/android.jar"
 KOTLIN_DIR="$TOOLS/kotlin"
 KEYSTORE="$PROJ/hidden_files/crypto-scanner.keystore"
 export KS_PASS="$(cat "$PROJ/hidden_files/keystore-password.txt")"
-OUT_APK="$HOME/workspace/crypto-arbitrage-scanner/crypto-gap-scanner-v1.0.2.apk"
+OUT_APK="$HOME/workspace/crypto-arbitrage-scanner/crypto-gap-scanner-v1.1.0.apk"
 BUILD="$PROJ/build"
 
 rm -rf "$BUILD"
@@ -38,7 +38,7 @@ echo "== 3. aapt2 =="
   --manifest "$PROJ/app/src/main/AndroidManifest.xml" \
   -0 arsc \
   --min-sdk-version 24 --target-sdk-version 36 \
-  --version-code 3 --version-name 1.0.2 \
+  --version-code 5 --version-name 1.1.0 \
   -o "$BUILD/resources.apk" \
   "$BUILD/res/res.zip"
 

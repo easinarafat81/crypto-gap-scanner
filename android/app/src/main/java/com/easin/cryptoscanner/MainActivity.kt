@@ -526,8 +526,9 @@ object Scanner {
 
         val kuCache = HashMap<String, Map<String, ChainInfo>>()
         val gateCache = HashMap<String, Map<String, ChainInfo>>()
+        val cacheLock = Any()
         fun chainsOf(exchange: String, coin: String): Map<String, ChainInfo> {
-            return when (exchange) {
+            return synchronized(cacheLock) { when (exchange) {
                 "KuCoin" -> kuCache.getOrPut(coin) {
                     try { walletKucoinCoin(coin) } catch (e: Exception) { emptyMap() } }
                 "Gate.io" -> {
@@ -547,23 +548,17 @@ object Scanner {
                     merged
                 }
                 else -> wallets[exchange]?.get(coin) ?: emptyMap()
-            }
+            } }
         }
 
-        val legit = ArrayList<Legit>()
-        val rejected = HashMap<String, Int>()
-        fun reject(reason: String) { rejected[reason] = (rejected[reason] ?: 0) + 1 }
-
-        for ((idx, c) in checked.withIndex()) {
-            if (idx % 10 == 0) progress("যাচাই চলছে… ${idx + 1}/${checked.size} (${c.coin}: ${c.buy} → ${c.sell})")
+        fun check(c: Cand): Pair<Legit?, String?> {
             val buyChains = chainsOf(c.buy, c.coin)
             val sellChains = chainsOf(c.sell, c.coin)
             if (buyChains.isEmpty() || sellChains.isEmpty()) {
                 val needKey = (c.buy == "OKX" && !keys.hasOkx) || (c.sell == "OKX" && !keys.hasOkx) ||
                     (c.buy == "Bybit" && !keys.hasBybit) || (c.sell == "Bybit" && !keys.hasBybit)
-                reject(if (needKey) "OKX/Bybit API key বসানো নেই — deposit/withdraw যাচাই হয়নি"
+                return Pair(null, if (needKey) "OKX/Bybit API key বসানো নেই — deposit/withdraw যাচাই হয়নি"
                        else "wallet data পাওয়া যায়নি")
-                continue
             }
 
             val routes = ArrayList<Triple<String, ChainInfo, ChainInfo>>()
@@ -578,11 +573,11 @@ object Scanner {
                 routes.add(Triple(chain, bc, sc))
             }
             if (routes.isEmpty()) {
-                reject(when {
+                return Pair(null, when {
                     sawMismatch -> "contract মেলে না (ভিন্ন token)"
                     sawCommon -> "common network-এ withdraw/deposit বন্ধ"
                     else -> "common network নেই"
-                }); continue
+                })
             }
 
             val buyAsks: List<Pair<Double, Double>>
@@ -590,10 +585,10 @@ object Scanner {
             try {
                 buyAsks = depth(c.buy, c.buyT.symbol).second
                 sellBids = depth(c.sell, c.sellT.symbol).first
-            } catch (e: Exception) { reject("orderbook আনা যায়নি"); continue }
+            } catch (e: Exception) { return Pair(null, "orderbook আনা যায়নি") }
 
             val bought = vwapBuy(buyAsks, amount)
-            if (bought == null) { reject("buy liquidity কম"); continue }
+            if (bought == null) { return Pair(null, "buy liquidity কম") }
             val coinsAfterBuyFee = bought.first * (1 - (TAKER[c.buy] ?: 0.1) / 100)
 
             var best: Legit? = null
@@ -613,8 +608,8 @@ object Scanner {
                     sc.confirmations, c.buyT.quoteVol, c.sellT.quoteVol)
                 if (best == null || netPct > best.netPct) best = cand
             }
-            if (best == null) { reject("min withdraw/deposit বা sell liquidity-তে আটকেছে"); continue }
-            if (best.netPct < minNet) { reject("fee/slippage কেটে net gap কম"); continue }
+            if (best == null) { return Pair(null, "min withdraw/deposit বা sell liquidity-তে আটকেছে") }
+            if (best.netPct < minNet) { return Pair(null, "fee/slippage কেটে net gap কম") }
 
             // re-check on a fresh snapshot
             Thread.sleep(1500)
@@ -632,9 +627,33 @@ object Scanner {
                     }
                 }
             } catch (e: Exception) { /* recheckNet stays -999 */ }
-            if (recheckNet < minNet) { reject("re-check-এ gap উধাও (fake/stale)"); continue }
-            legit.add(best.copy(netPctRecheck = recheckNet))
+            if (recheckNet < minNet) { return Pair(null, "re-check-এ gap উধাও (fake/stale)") }
+            return Pair(best.copy(netPctRecheck = recheckNet), null)
         }
+
+        val legit = ArrayList<Legit>()
+        val rejected = HashMap<String, Int>()
+        val doneCount = java.util.concurrent.atomic.AtomicInteger(0)
+        val checkPool = Executors.newFixedThreadPool(8)
+        val futures = checked.map { c ->
+            checkPool.submit(Callable {
+                val r = check(c)
+                val n = doneCount.incrementAndGet()
+                if (n % 10 == 0 || n == checked.size)
+                    progress("যাচাই চলছে… $n/${checked.size} candidate")
+                r
+            })
+        }
+        for (f in futures) {
+            try {
+                val (found, reason) = f.get()
+                if (found != null) legit.add(found)
+                else if (reason != null) rejected[reason] = (rejected[reason] ?: 0) + 1
+            } catch (e: Exception) {
+                rejected["যাচাই ব্যর্থ"] = (rejected["যাচাই ব্যর্থ"] ?: 0) + 1
+            }
+        }
+        checkPool.shutdown()
         legit.sortByDescending { it.netPct }
         return ScanResult(legit, rejected, bases.size, checked.size, exchanges, errors,
             (System.currentTimeMillis() - started) / 1000.0)
@@ -657,33 +676,64 @@ class MainActivity : Activity() {
     private lateinit var bybitSecretInput: EditText
     @Volatile private var scanning = false
 
-    private val bg = Color.parseColor("#0B1220")
-    private val cardBg = Color.parseColor("#111A2E")
-    private val border = Color.parseColor("#22345C")
-    private val textMain = Color.parseColor("#E8EEFC")
+    private val bg = Color.parseColor("#070D1A")
+    private val cardBg = Color.parseColor("#101A30")
+    private val cardBg2 = Color.parseColor("#0D1526")
+    private val border = Color.parseColor("#1E2E52")
+    private val textMain = Color.parseColor("#F2F6FF")
     private val textMuted = Color.parseColor("#93A4C4")
-    private val green = Color.parseColor("#34D399")
-    private val amber = Color.parseColor("#FBBF24")
+    private val textSoft = Color.parseColor("#C3D2EE")
+    private val green = Color.parseColor("#22C55E")
+    private val greenSoft = Color.parseColor("#7DD3A8")
+    private val gold = Color.parseColor("#F5B731")
+    private val blue = Color.parseColor("#2E7CF6")
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    private fun rounded(color: Int, radius: Int, strokeColor: Int? = null): GradientDrawable {
+        val shape = GradientDrawable()
+        shape.setColor(color); shape.cornerRadius = dp(radius).toFloat()
+        if (strokeColor != null) shape.setStroke(dp(1), strokeColor)
+        return shape
+    }
+    private fun gradient(c1: String, c2: String, radius: Int): GradientDrawable {
+        val shape = GradientDrawable(
+            GradientDrawable.Orientation.TL_BR,
+            intArrayOf(Color.parseColor(c1), Color.parseColor(c2)))
+        shape.cornerRadius = dp(radius).toFloat()
+        return shape
+    }
     private fun card(): LinearLayout {
         val l = LinearLayout(this)
         l.orientation = LinearLayout.VERTICAL
-        val shape = GradientDrawable()
-        shape.setColor(cardBg); shape.cornerRadius = dp(12).toFloat()
-        shape.setStroke(dp(1), border)
-        l.background = shape
-        l.setPadding(dp(14), dp(12), dp(14), dp(12))
+        l.background = rounded(cardBg, 18, border)
+        l.elevation = dp(3).toFloat()
+        l.setPadding(dp(16), dp(14), dp(16), dp(14))
         val lp = LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
-        lp.bottomMargin = dp(12); l.layoutParams = lp
+        lp.bottomMargin = dp(14); l.layoutParams = lp
         return l
     }
     private fun text(s: String, size: Float, color: Int, bold: Boolean = false): TextView {
         val t = TextView(this)
         t.text = s; t.textSize = size; t.setTextColor(color)
         if (bold) t.typeface = Typeface.DEFAULT_BOLD
-        t.setLineSpacing(0f, 1.25f)
+        t.setLineSpacing(0f, 1.3f)
+        return t
+    }
+    private fun sectionTitle(s: String): TextView {
+        val t = text(s, 15f, textMain, true)
+        t.setPadding(dp(2), dp(4), 0, dp(8))
+        return t
+    }
+    private fun chip(s: String, bgColor: Int, fg: Int): TextView {
+        val t = text(s, 11f, fg, true)
+        t.background = rounded(bgColor, 999)
+        t.setPadding(dp(9), dp(4), dp(9), dp(4))
+        val lp = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+        lp.rightMargin = dp(6); lp.bottomMargin = dp(6)
+        t.layoutParams = lp
         return t
     }
     private fun fmtPrice(v: Double): String = when {
@@ -701,93 +751,151 @@ class MainActivity : Activity() {
         val root = LinearLayout(this)
         root.orientation = LinearLayout.VERTICAL
         root.setBackgroundColor(bg)
-        root.setPadding(dp(16), dp(20), dp(16), dp(16))
+        root.setPadding(dp(16), dp(18), dp(16), dp(20))
 
-        root.addView(text("🪙 Crypto Gap Scanner", 22f, textMain, true))
-        root.addView(text(
-            "Binance · Bybit · Bitget · Gate.io · WhiteBIT · KuCoin · OKX\n" +
-            "শুধু legit gap: withdraw/deposit চালু, একই network, দুই দিকেই liquidity, " +
-            "সব fee কেটে net লাভ। Fake gap বাদ যাবে, কেন বাদ গেল তাও দেখাবে।",
-            13f, textMuted))
+        // ---------- header ----------
+        val header = LinearLayout(this)
+        header.orientation = LinearLayout.VERTICAL
+        header.background = gradient("#0000CC", "#003D99", 22)
+        header.elevation = dp(6).toFloat()
+        header.setPadding(dp(18), dp(18), dp(18), dp(16))
+        val headerLp = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+        headerLp.bottomMargin = dp(14); header.layoutParams = headerLp
 
+        val titleRow = LinearLayout(this)
+        titleRow.orientation = LinearLayout.HORIZONTAL
+        titleRow.gravity = Gravity.CENTER_VERTICAL
+        val coin = text("🪙", 26f, Color.WHITE)
+        coin.gravity = Gravity.CENTER
+        coin.background = rounded(Color.parseColor("#1A3A8F"), 999,
+            Color.parseColor("#4D7DFF"))
+        val coinLp = LinearLayout.LayoutParams(dp(54), dp(54))
+        coinLp.rightMargin = dp(12); coin.layoutParams = coinLp
+        titleRow.addView(coin)
+        val titleBox = LinearLayout(this)
+        titleBox.orientation = LinearLayout.VERTICAL
+        titleBox.addView(text("Crypto Gap Scanner", 23f, Color.WHITE, true))
+        titleBox.addView(text("শুধু legit gap · fee বাদে net লাভ", 13f,
+            Color.parseColor("#BFD4FF")))
+        titleRow.addView(titleBox)
+        header.addView(titleRow)
+
+        val chipRow = LinearLayout(this)
+        chipRow.orientation = LinearLayout.HORIZONTAL
+        chipRow.setPadding(0, dp(14), 0, 0)
+        val chipBg = Color.parseColor("#1A3A8F")
+        for (name in listOf("Binance", "Bybit", "Bitget", "Gate.io")) {
+            chipRow.addView(chip(name, chipBg, Color.WHITE))
+        }
+        header.addView(chipRow)
+        val chipRow2 = LinearLayout(this)
+        chipRow2.orientation = LinearLayout.HORIZONTAL
+        for (name in listOf("WhiteBIT", "KuCoin", "OKX")) {
+            chipRow2.addView(chip(name, chipBg, Color.WHITE))
+        }
+        chipRow2.addView(chip("🏠 Widget: প্রতি মিনিটে realtime",
+            Color.parseColor("#14532D"), greenSoft))
+        header.addView(chipRow2)
+        root.addView(header)
+
+        // ---------- how it verifies ----------
+        val verifyCard = card()
+        verifyCard.addView(text("✅ প্রতিটা gap যেভাবে যাচাই হয়", 15f, textMain, true))
+        verifyCard.addView(text(
+            "Orderbook liquidity দুই দিকে · withdraw চালু · deposit চালু · " +
+            "একই network · contract মিল · buy+withdraw+sell fee ও slippage কেটে " +
+            "net gap · দ্বিতীয়বার re-check। Fake gap বাদ যাবে, কেন বাদ গেল তাও দেখাবে।",
+            13f, textSoft))
+        root.addView(verifyCard)
+
+        // ---------- settings ----------
+        root.addView(sectionTitle("⚙️  Scan সেটিংস"))
+        val settingsCard = card()
         val inputRow = LinearLayout(this)
         inputRow.orientation = LinearLayout.HORIZONTAL
-        inputRow.setPadding(0, dp(16), 0, dp(8))
-
         fun inputBox(label: String, value: String): Pair<LinearLayout, EditText> {
             val box = LinearLayout(this)
             box.orientation = LinearLayout.VERTICAL
-            box.addView(text(label, 12f, textMuted))
+            box.addView(text(label, 12f, textMuted, true))
             val e = EditText(this)
-            e.setText(value); e.setTextColor(textMain)
+            e.setText(value); e.setTextColor(textMain); e.textSize = 17f
+            e.typeface = Typeface.DEFAULT_BOLD
             e.setHintTextColor(textMuted)
             e.inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
-            val shape = GradientDrawable()
-            shape.setColor(Color.parseColor("#131D33"))
-            shape.cornerRadius = dp(8).toFloat(); shape.setStroke(dp(1), border)
-            e.background = shape
-            e.setPadding(dp(10), dp(8), dp(10), dp(8))
+            e.background = rounded(Color.parseColor("#0A1322"), 12, border)
+            e.setPadding(dp(12), dp(10), dp(12), dp(10))
             box.addView(e)
             val lp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             lp.rightMargin = dp(10); box.layoutParams = lp
             return Pair(box, e)
         }
-        val (amountBox, amountE) = inputBox("পরিমাণ (USDT)", prefs.getString("amount", "1000") ?: "1000")
-        val (minBox, minE) = inputBox("সর্বনিম্ন net gap % (fee বাদে)", prefs.getString("min_net", "1.0") ?: "1.0")
+        val (amountBox, amountE) = inputBox("পরিমাণ (USDT)",
+            prefs.getString("amount", "1000") ?: "1000")
+        val (minBox, minE) = inputBox("সর্বনিম্ন net gap % (fee বাদে)",
+            prefs.getString("min_net", "1.0") ?: "1.0")
         amountInput = amountE; minInput = minE
         inputRow.addView(amountBox); inputRow.addView(minBox)
-        root.addView(inputRow)
+        settingsCard.addView(inputRow)
 
         scanButton = Button(this)
-        scanButton.text = "▶  Scan করো"
-        scanButton.textSize = 16f
+        scanButton.text = "▶   এখনই Scan করো"
+        scanButton.textSize = 17f
+        scanButton.typeface = Typeface.DEFAULT_BOLD
         scanButton.setTextColor(Color.WHITE)
-        val btnShape = GradientDrawable()
-        btnShape.setColor(Color.parseColor("#2563EB")); btnShape.cornerRadius = dp(10).toFloat()
-        scanButton.background = btnShape
-        scanButton.setPadding(0, dp(12), 0, dp(12))
+        scanButton.background = gradient("#2E7CF6", "#0000CC", 14)
+        scanButton.elevation = dp(4).toFloat()
+        val btnLp = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(56))
+        btnLp.topMargin = dp(14); scanButton.layoutParams = btnLp
         scanButton.setOnClickListener { runScan() }
-        root.addView(scanButton)
+        settingsCard.addView(scanButton)
 
         autoCheck = CheckBox(this)
-        autoCheck.text = "প্রতি ৬০ সেকেন্ডে auto scan"
-        autoCheck.setTextColor(textMuted); autoCheck.textSize = 13f
+        autoCheck.text = "অ্যাপ খোলা থাকলে প্রতি ৬০ সেকেন্ডে auto scan"
+        autoCheck.setTextColor(textSoft); autoCheck.textSize = 13f
         autoCheck.setOnCheckedChangeListener { _, checked ->
             if (checked) scheduleAuto() else handler.removeCallbacks(autoRunnable)
         }
-        root.addView(autoCheck)
+        settingsCard.addView(autoCheck)
+        settingsCard.addView(text(
+            "🏠 হোম স্ক্রিনে widget যোগ করো: হোম স্ক্রিনে চেপে ধরে Widgets → " +
+            "Crypto Gap Scanner। অ্যাপ না খুলেই প্রতি মিনিটে realtime সেরা gap দেখাবে।",
+            12f, textMuted))
+        root.addView(settingsCard)
 
-        statusView = text("", 13f, textMuted)
-        statusView.setPadding(0, dp(8), 0, dp(12))
-        root.addView(statusView)
+        // ---------- status + results ----------
+        root.addView(sectionTitle("📊  ফলাফল"))
+        val statusCard = card()
+        statusCard.background = rounded(cardBg2, 18, border)
+        statusView = text("Scan শুরু হচ্ছে…", 13f, textSoft)
+        statusCard.addView(statusView)
+        root.addView(statusCard)
 
         resultsBox = LinearLayout(this)
         resultsBox.orientation = LinearLayout.VERTICAL
         root.addView(resultsBox)
 
+        // ---------- API keys ----------
+        root.addView(sectionTitle("🔑  OKX / Bybit API key (read-only)"))
         val keyCard = card()
-        keyCard.addView(text("🔑 OKX / Bybit API key (read-only)", 15f, textMain, true))
         keyCard.addView(text(
             "বাকি ৫টা exchange-এ key লাগে না। OKX আর Bybit deposit/withdraw-এর তথ্য " +
             "পাবলিক দেয় না, তাই ওই দুটোর route legit তালিকায় চাইলে এখানে read-only " +
             "API key বসাও। Trade/Withdraw permission একদম দেবে না, শুধু Read। " +
             "Key শুধু এই ফোনেই থাকে — chat-এ বা অন্য কোথাও পাঠিয়ো না।", 12f, textMuted))
         fun keyInput(label: String, prefKey: String, secret: Boolean): EditText {
-            keyCard.addView(text(label, 12f, textMuted))
+            val labelView = text(label, 12f, textMuted, true)
+            labelView.setPadding(0, dp(10), 0, dp(4))
+            keyCard.addView(labelView)
             val e = EditText(this)
             e.setText(prefs.getString(prefKey, "") ?: "")
             e.setTextColor(textMain); e.setHintTextColor(textMuted)
             e.inputType = if (secret)
                 InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
             else InputType.TYPE_CLASS_TEXT
-            val shape = GradientDrawable()
-            shape.setColor(Color.parseColor("#131D33"))
-            shape.cornerRadius = dp(8).toFloat(); shape.setStroke(dp(1), border)
-            e.background = shape
-            e.setPadding(dp(10), dp(8), dp(10), dp(8))
-            val lp = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
-            lp.bottomMargin = dp(8); e.layoutParams = lp
+            e.background = rounded(Color.parseColor("#0A1322"), 12, border)
+            e.setPadding(dp(12), dp(10), dp(12), dp(10))
             keyCard.addView(e)
             return e
         }
@@ -798,10 +906,13 @@ class MainActivity : Activity() {
         bybitSecretInput = keyInput("Bybit Secret Key", "bybit_secret", true)
         val saveKeys = Button(this)
         saveKeys.text = "Key সেভ করে আবার Scan করো"
+        saveKeys.textSize = 15f
+        saveKeys.typeface = Typeface.DEFAULT_BOLD
         saveKeys.setTextColor(Color.WHITE)
-        val saveShape = GradientDrawable()
-        saveShape.setColor(Color.parseColor("#1F6FEB")); saveShape.cornerRadius = dp(10).toFloat()
-        saveKeys.background = saveShape
+        saveKeys.background = gradient("#1F6FEB", "#0B3D91", 14)
+        val saveLp = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(52))
+        saveLp.topMargin = dp(14); saveKeys.layoutParams = saveLp
         saveKeys.setOnClickListener {
             getSharedPreferences("scanner", Context.MODE_PRIVATE).edit()
                 .putString("okx_key", okxKeyInput.text.toString().trim())
@@ -818,7 +929,8 @@ class MainActivity : Activity() {
         root.addView(text(
             "⚠ সৎ সীমা: coin পাঠাতে যতক্ষণ লাগে ততক্ষণে sell price বদলে যেতে পারে — " +
             "legit gap মানেই লাভ নিশ্চিত না। Gate.io/WhiteBIT থেকে পাঠালে withdraw fee " +
-            "অ্যাপে জানা যায় না (⚠ চিহ্ন থাকবে), নিজে যাচাই করো।",
+            "অ্যাপে জানা যায় না (⚠ চিহ্ন থাকবে), নিজে যাচাই করো। Widget প্রতি মিনিটে " +
+            "scan করে বলে battery/data কিছুটা বেশি খরচ হতে পারে।",
             12f, textMuted))
 
         val scroll = ScrollView(this)
@@ -863,7 +975,7 @@ class MainActivity : Activity() {
             .putString("min_net", minInput.text.toString()).apply()
         scanning = true
         scanButton.isEnabled = false
-        scanButton.text = "⏳ Scan চলছে…"
+        scanButton.text = "⏳   Scan চলছে…"
         resultsBox.removeAllViews()
         statusView.text = "শুরু হচ্ছে…"
         Thread {
@@ -884,11 +996,13 @@ class MainActivity : Activity() {
     private fun finishScan() {
         scanning = false
         scanButton.isEnabled = true
-        scanButton.text = "▶  Scan করো"
+        scanButton.text = "▶   এখনই Scan করো"
     }
 
     private fun showResult(r: ScanResult, amount: Double, minNet: Double) {
         finishScan()
+        WidgetSummary.save(this, r, amount, minNet)
+        WidgetSummary.renderAll(this)
         val sb = StringBuilder()
         sb.append("${r.coinsSeen} coin · ${r.candidates} candidate যাচাই · ")
         sb.append(String.format(Locale.US, "%.0f", r.seconds)).append(" সেকেন্ড")
@@ -906,43 +1020,72 @@ class MainActivity : Activity() {
 
         if (r.legit.isEmpty()) {
             val c = card()
-            c.addView(text("এখন কোনো legit gap নেই", 16f, textMain, true))
-            c.addView(text(
-                "$${fmtNum(amount)}-তে net ≥ $minNet% লাভের কোনো সুযোগ এই মুহূর্তে নেই। " +
-                "এটাই স্বাভাবিক — বেশিরভাগ বড় gap-ই deposit বন্ধ বা liquidity কম থাকায় fake হয়। " +
-                "Auto scan চালু রাখলে সুযোগ এলেই এখানে দেখাবে।", 13f, textMuted))
+            c.gravity = Gravity.CENTER_HORIZONTAL
+            val icon = text("🔍", 34f, textMain)
+            icon.gravity = Gravity.CENTER
+            c.addView(icon)
+            val title = text("এখন কোনো legit gap নেই", 17f, textMain, true)
+            title.gravity = Gravity.CENTER
+            c.addView(title)
+            val body = text(
+                "$${fmtNum(amount)}-তে fee বাদে net ≥ $minNet% লাভের কোনো সুযোগ " +
+                "এই মুহূর্তে নেই। এটাই স্বাভাবিক — বেশিরভাগ বড় gap-ই deposit বন্ধ " +
+                "বা liquidity কম থাকায় fake হয়। Widget-এ realtime দেখতে থাকো, " +
+                "সুযোগ এলেই সেখানে দেখাবে।", 13f, textMuted)
+            body.gravity = Gravity.CENTER
+            c.addView(body)
             resultsBox.addView(c)
             return
         }
         for (x in r.legit) {
             val c = card()
+            c.background = rounded(cardBg, 18, Color.parseColor("#14532D"))
             val head = LinearLayout(this)
             head.orientation = LinearLayout.HORIZONTAL
             head.gravity = Gravity.CENTER_VERTICAL
-            val coinT = text("${x.coin}/USDT", 18f, textMain, true)
+            val coinT = text("${x.coin} / USDT", 19f, textMain, true)
             coinT.layoutParams = LinearLayout.LayoutParams(
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             head.addView(coinT)
-            head.addView(text(
-                String.format(Locale.US, "net +%.2f%% · $%.2f", x.netPct, x.profitUsdt),
-                16f, green, true))
+            val badge = text(
+                String.format(Locale.US, "net +%.2f%% · +$%.2f", x.netPct, x.profitUsdt),
+                14f, Color.WHITE, true)
+            badge.background = gradient("#22C55E", "#15803D", 999)
+            badge.setPadding(dp(12), dp(6), dp(12), dp(6))
+            head.addView(badge)
             c.addView(head)
+
+            val route = LinearLayout(this)
+            route.orientation = LinearLayout.HORIZONTAL
+            route.gravity = Gravity.CENTER_VERTICAL
+            route.setPadding(0, dp(12), 0, dp(4))
+            route.addView(chip("🟢 কেনো: ${x.buyEx}",
+                Color.parseColor("#13294D"), textSoft))
+            route.addView(text("→", 16f, gold, true))
+            route.addView(chip(x.network, Color.parseColor("#3A2E0A"), gold))
+            route.addView(text("→", 16f, gold, true))
+            route.addView(chip("🔴 বেচো: ${x.sellEx}",
+                Color.parseColor("#13294D"), textSoft))
+            c.addView(route)
+
             c.addView(text(
-                "কিনো: ${x.buyEx} @ ${fmtPrice(x.buyVwap)}\n" +
-                "পাঠাও: ${x.network} network-এ (withdraw fee ${x.withdrawFee} ${x.coin}" +
-                (if (x.feeUnknown) " ⚠ fee প্রকাশিত নয়, নিজে যাচাই করো" else "") + ")\n" +
-                "বেচো: ${x.sellEx} @ ${fmtPrice(x.sellVwap)}\n" +
-                "পাবে ≈ ${String.format(Locale.US, "%.6f", x.coinsNet)} ${x.coin}" +
-                (if (x.confirmations.isNotEmpty()) " · deposit confirmations: ${x.confirmations}" else "") +
+                "Buy গড় দাম ${fmtPrice(x.buyVwap)}  ·  Sell গড় দাম ${fmtPrice(x.sellVwap)}\n" +
+                "Withdraw fee ${x.withdrawFee} ${x.coin}" +
+                (if (x.feeUnknown) " ⚠ fee প্রকাশিত নয়, নিজে যাচাই করো" else "") +
+                "  ·  পাবে ≈ ${String.format(Locale.US, "%.6f", x.coinsNet)} ${x.coin}" +
+                (if (x.confirmations.isNotEmpty())
+                    "\nDeposit confirmations: ${x.confirmations}" else "") +
                 "\n24h volume — buy $${fmtNum(x.buyVol)} / sell $${fmtNum(x.sellVol)}" +
-                "\nRe-check net: ${String.format(Locale.US, "%.2f", x.netPctRecheck)}%",
-                13f, Color.parseColor("#AEBDDB")))
-            c.addView(text(
-                "✓ buy liquidity · ✓ sell liquidity · ✓ withdraw চালু · ✓ deposit চালু · " +
-                "✓ একই network · " +
+                "  ·  Re-check net ${String.format(Locale.US, "%.2f", x.netPctRecheck)}%",
+                13f, textSoft))
+            val checks = text(
+                "✓ buy liquidity   ✓ sell liquidity   ✓ withdraw চালু   ✓ deposit চালু\n" +
+                "✓ একই network   " +
                 (if (x.contractChecked) "✓ contract মিলেছে" else "contract একদিকে প্রকাশিত নয়") +
-                " · ✓ fee কেটে net gap · ✓ re-check পাস",
-                12f, Color.parseColor("#7DD3A8")))
+                "   ✓ fee কেটে net gap   ✓ re-check পাস",
+                12f, greenSoft)
+            checks.setPadding(0, dp(8), 0, 0)
+            c.addView(checks)
             resultsBox.addView(c)
         }
     }
