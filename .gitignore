@@ -1,0 +1,7 @@
+*.keystore
+keystore-password.txt
+hidden_files/
+build/
+__pycache__/
+*.apk
+*.idsig
